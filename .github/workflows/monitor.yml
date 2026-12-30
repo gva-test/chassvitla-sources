@@ -2,7 +2,8 @@ name: ChasSvitla Monitor
 on:
   workflow_dispatch:
   schedule:
-    - cron: '7,22,37,52 * * * *'
+    - cron: '0 8 * * *'
+      timezone: 'Europe/Kyiv'
 permissions:
   contents: read
 concurrency:
@@ -174,11 +175,7 @@ jobs:
                   lines.append(event)
               return lines
 
-          def scan(st,now,manual):
-              local=datetime.fromtimestamp(now,TZ)
-              day=local.date().isoformat()
-              daily=local.hour>=8 and st.get('digest')!=day
-
+          def scan(st,now):
               prev=st.get('cfg')
               events=[]
               try:
@@ -192,7 +189,7 @@ jobs:
                               events.append(REG[k][1]+'\nБуло: '+'; '.join(prev['regions'][k])+'\nСтало: '+'; '.join(cfg['regions'][k]))
                   st['cfg']=cfg
               except Exception:
-                  if not st.get('bad') or manual or daily: events.append('🔴 Перевірте доступність, підпис і редакцію sources.json\n'+CONFIG)
+                  events.append('🔴 Перевірте доступність, підпис і редакцію sources.json\n'+CONFIG)
                   st['bad']=True
                   if not prev: return events
                   cfg=prev
@@ -204,7 +201,6 @@ jobs:
               down=sum(r.startswith(('HTTP ','мережа')) for r in results)
               today=sum(r in ('',stale) for r in results)
               old={u:e for u,e in st.get('errors',{}).items() if e.get('error')!=stale}
-              gaps=[]
               restored=[]
               new={}
               for (k,i,u),err in zip(jobs,results):
@@ -213,42 +209,22 @@ jobs:
                   if err in ('',stale):
                       if last.get('sent'): restored.append(title)
                       continue
-                  count=last.get('count',0)+1
-                  alert=manual or count>=2 or ' → ' in err
-                  rec=new[u]=dict(count=count,sent=alert or last.get('sent',False),error=err)
-                  if alert and (manual or not last.get('sent') or last.get('error')!=err or now-last.get('at',0)>=86400):
-                      rec['at']=now
-                      backup=any(a==k and r in ('',stale) for (a,b,c),r in zip(jobs,results))
-                      if err==missing:
-                          if backup: gaps.append(title)
-                          elif REG[k][1] not in gaps: gaps.append(REG[k][1])
-                          continue
-                      events.append(('🟠 ' if backup else '🔴 ')+title+' — '+err+'\n'+u+'\n'+('Інше джерело містить черги на сьогодні.' if backup else 'Дані на сьогодні не підтверджені.'))
-                      if err.startswith('HTTP 3') or err in ('HTTP 404','HTTP 410'):
-                          candidate=find_new(k,u,err,now)
-                          events.append('Кандидат • '+title+' — '+candidate if candidate else 'Перевірте репозиторій. Нову адресу не підтверджено.')
-                  else: rec['at']=last.get('at',0)
-              if daily: st['digest']=day
-              if gaps and not (manual or daily): events.append('🟡 Без черг на сьогодні — '+', '.join(gaps))
+                  new[u]=dict(sent=True,error=err)
+                  backup=any(a==k and r in ('',stale) for (a,b,c),r in zip(jobs,results))
+                  if err==missing: continue
+                  events.append(('🟠 ' if backup else '🔴 ')+title+' — '+err+'\n'+u+'\n'+('Інше джерело містить черги на сьогодні.' if backup else 'Дані на сьогодні не підтверджені.'))
+                  if err.startswith('HTTP 3') or err in ('HTTP 404','HTTP 410'):
+                      candidate=find_new(k,u,err,now)
+                      events.append('Кандидат • '+title+' — '+candidate if candidate else 'Перевірте репозиторій. Нову адресу не підтверджено.')
               if restored: events.append('✅ Дані відновлено — '+', '.join(restored))
               st['errors']=new
-              if manual or daily or events or not prev:
-                  return overview(cfg,jobs,results,now,st.get('bad'),events)
-              return []
+              return overview(cfg,jobs,results,now,st.get('bad'),events)
 
           if __name__=='__main__':
               CHAT=os.getenv('TG_CHANNEL','').strip()
               if not re.fullmatch('-10[0-9]{11}',CHAT) or not os.getenv('TG_TOKEN'): raise SystemExit('Потрібні Actions secrets TG_TOKEN та TG_CHANNEL (-100...)')
               st=json.loads(STATE.read_text()) if STATE.exists() else {}
-              manual=os.getenv('GITHUB_EVENT_NAME')=='workflow_dispatch'
-              updates=telegram('getUpdates',offset=st.get('offset',0),allowed_updates=['channel_post'],timeout=0)
-              for entry in updates:
-                  st['offset']=entry['update_id']+1
-                  m=entry.get('channel_post',{})
-                  cmd=m.get('text','').strip().lower()
-                  if str(m.get('chat',{}).get('id'))==CHAT and cmd in ('/status','/details'):
-                      manual=True
-              lines=scan(st,time.time(),manual)
+              lines=scan(st,time.time())
               if lines: send(lines)
               STATE.write_text(json.dumps(st))
               print('Перевірка завершена. Проблем доступу або даних:',len(st.get('errors',{})))

@@ -1,0 +1,186 @@
+name: ChasSvitla Monitor
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+permissions:
+  contents: read
+concurrency:
+  group: chassvitla-monitor
+  cancel-in-progress: false
+jobs:
+  watch:
+    if: github.repository == 'gva-test/chassvitla-sources' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/cache@v5
+        with:
+          path: watch-state.json
+          key: watch-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: watch-v1-
+      - name: Check sources
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHANNEL: ${{ secrets.TG_CHANNEL }}
+        shell: python
+        run: |
+          import json, os, re, base64, subprocess, tempfile, time
+          import urllib.request as web
+          from urllib.error import HTTPError
+          from urllib.parse import urljoin
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          from pathlib import Path
+          from concurrent.futures import ThreadPoolExecutor
+          from functools import lru_cache
+          REG = {'vinnytsia': ['vinnytsia', 'Вінницька область'], 'dnipro': ['dnipro', 'Дніпропетровська область · ДТЕК'], 'zhytomyr': ['Zhytomyr', 'Житомирська область'], 'zakarpattia': ['Uzhhorod', 'Закарпатська область'], 'zaporizhzhia': ['Zaporizhzhia', 'Запорізька область'], 'ivano-frankivsk': ['Ivano-Frankivsk', 'Івано-Франківська область'], 'kyiv': ['kyiv', 'Київ · місто'], 'kyiv-region': ['kyiv-region', 'Київська область'], 'lviv': ['Lviv', 'Львівська область'], 'odesa': ['odesa', 'Одеська область · ДТЕК'], 'poltava': ['poltava', 'Полтавська область'], 'rivne': ['Rivne', 'Рівненська область'], 'ternopil': ['Ternopil', 'Тернопільська область'], 'kharkiv': ['Kharkiv', 'Харківська область'], 'khmelnytskyi': ['Khmelnytskoblenerho', 'Хмельницька область'], 'cherkasy': ['Cherkasy', 'Черкаська область'], 'chernihiv': ['Chernihivoblenergo', 'Чернігівська область']}
+          PUB = 'MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAuv9j5C9q9OobFvpmOW5qhb9JYMgJGBrq9zBx8e9JDSHaVPsN5EtoOLhbLlio9kXSUPPKbihdgAP5+Y8lSjAGI4/vv0c8xUYwLDyhQFIQ9dMKVDH/8ZAE1q+OyHyQ71xmnUtkflUkQsmQQzhIJULVNn/U2vkp1Sdv4vfJoTcBNoeusQv5m9BldoVlssRLXQOJzTpjI1sVwEgyF0y1zVXNclYAO13EREs/cXH/XG2zL7SjhC4/qFquZEW3B1eYrsZBF1VSNZcL25AXQB0WVYaPEedX82sDdEHvbCpRQW/XeUV3Fz1CMKrfbN4MBvALuVK6/ygN2JFUYcMQxIUt2ml4VcA5kSumb4vJsFxuX5quXdw3fKY35x4R29gGWHn+d36X3kZ6LgysOKrn0Q5zLMrlVN2DAosP4ZJKjYAbx1STWkV5/kfCGDXBXmGPw0eVsFa//tTJ8nwygl0w9cK8lIUc1pUuXZe/re2aTovRJeQ7zAkqB5VDuTpastG08Kwma/anAgMBAAE='
+          RAW='https://raw.githubusercontent.com/'
+          CONFIG=RAW+'gva-test/chassvitla-sources/main/sources.json'
+          TZ=ZoneInfo('Europe/Kyiv')
+          STATE=Path('watch-state.json')
+          class Direct(web.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          
+          def read(url,limit=2097152,body=None):
+              req=web.Request(url,body,{'User-Agent':'ChasSvitla Android'})
+              if body: req.add_header('Content-Type','application/json')
+              with web.build_opener(Direct).open(req,timeout=10) as r:
+                  b=r.read(limit+1)
+                  if len(b)>limit: raise ValueError('завеликий файл')
+                  return json.loads(b)
+          
+          def valid(u):
+              return isinstance(u,str) and len(u)<=500 and '..' not in u and re.fullmatch(r'https://raw\.githubusercontent\.com/[\w-]+/[\w.-]+/[\w./-]+\.json',u,re.ASCII)
+          
+          def config(doc):
+              with tempfile.TemporaryDirectory() as d:
+                  k=Path(d)/'pub'
+                  s=Path(d)/'sig'
+                  k.write_bytes(base64.b64decode(PUB))
+                  s.write_bytes(base64.b64decode(doc['signature'],validate=True))
+                  subprocess.run(['openssl','dgst','-sha256','-verify',str(k),'-keyform','DER','-signature',str(s)],input=doc['payload'].encode(),capture_output=True,check=True)
+              c=json.loads(doc['payload'])
+              if type(c['revision'])!=int or not 1<=c['revision']<=2147483647 or set(c['regions'])!=set(REG): raise ValueError()
+              for urls in c['regions'].values():
+                  if type(urls)!=list or not 1<=len(urls)<=2 or not all(map(valid,urls)): raise ValueError()
+              return c
+          
+          def check(k,u,now):
+              try:
+                  j=read(u)
+                  if j['regionId'].lower() not in (k,REG[k][0].lower()): return 'інший регіон'
+                  if (j.get('lastUpdateStatus') or {}).get('ok') is False: return 'помилка оновлення'
+                  stamp=datetime.fromisoformat(j['lastUpdated'].replace('Z','+00:00'))
+                  if not stamp.tzinfo: return 'час без часового поясу'
+                  age=now-stamp.timestamp()
+                  if age>7200: return 'старіше 2 год'
+                  if age< -600: return 'час у майбутньому'
+                  today=datetime.fromtimestamp(now,TZ).date()
+                  day=next((v for t,v in j['fact']['data'].items() if datetime.fromtimestamp(int(t),TZ).date()==today),{})
+                  qs=[v for name,v in day.items() if re.fullmatch(r'GPV[1-9]\d{0,2}\.[1-9]\d?',name) and isinstance(v,dict)]
+                  if not qs: return 'немає черг на сьогодні'
+                  if not any(str(h) in q and q[str(h)] in ('yes','no','maybe','first','second','mfirst','msecond') for q in qs for h in range(1,25)): return 'невідомий формат годин'
+                  return ''
+              except HTTPError as e:
+                  target=urljoin(u,e.headers.get('Location',''))
+                  if 300<=e.code<400 and valid(target) and target!=u: return 'HTTP '+str(e.code)+' → '+target
+                  return 'HTTP '+str(e.code)
+              except (OSError,TimeoutError): return 'мережа або тайм-аут'
+              except Exception: return 'пошкоджений JSON або новий формат'
+          
+          @lru_cache(None)
+          def tree(repo):
+              try:
+                  api='https://api.github.com/repos/'+repo
+                  branch=read(api)['default_branch']
+                  return [RAW+repo+'/'+branch+'/'+i['path'] for i in read(api+'/git/trees/'+branch+'?recursive=1',5000000)['tree'] if i['type']=='blob' and i['path'].endswith('.json')]
+              except Exception: return []
+          
+          def find_new(k,u,err,now):
+              repo='/'.join(u[len(RAW):].split('/')[:2])
+              names={u.split('/')[-1].lower(),k+'.json',REG[k][0].lower()+'.json'}
+              paths=[a for a in tree(repo) if a.split('/')[-1].lower() in names]
+              if ' → ' in err: paths.insert(0,err.split(' → ')[1])
+              for a in paths[:4]:
+                  if a!=u and valid(a) and not check(k,a,now): return a
+          
+          def telegram(method,**params):
+              try:
+                  result=read('https://api.telegram.org/bot'+os.environ['TG_TOKEN'].strip()+'/'+method,body=json.dumps(params).encode())
+                  if result['ok']: return result['result']
+              except HTTPError as e: raise SystemExit('Telegram HTTP '+str(e.code)+' — перевірте токен, ID, право публікації та відсутність webhook.') from None
+              except Exception: pass
+              raise SystemExit('Telegram недоступний або відповідь некоректна')
+          
+          def send(lines):
+              block=''
+              for line in lines:
+                  if len(block)+len(line)>3450:
+                      telegram('sendMessage',chat_id=CHAT,text=block,link_preview_options={'is_disabled':True})
+                      block=''
+                      time.sleep(2)
+                  block+=line+'\n'
+              if block: telegram('sendMessage',chat_id=CHAT,text=block,link_preview_options={'is_disabled':True})
+          
+          def scan(st,now,manual):
+              prev=st.get('cfg')
+              events=[]
+              try:
+                  cfg=config(read(CONFIG,65536))
+                  if prev and (cfg['revision']<prev['revision'] or (cfg['revision']==prev['revision'] and cfg!=prev)): raise ValueError()
+                  if st.pop('bad',False): events.append('✅ Перелік джерел відновлено')
+                  if prev and prev!=cfg:
+                      events.append('🔄 Нова підписана редакція №'+str(cfg['revision']))
+                      for k in REG:
+                          if prev['regions'][k]!=cfg['regions'][k]:
+                              events.append(REG[k][1]+'\nБуло: '+'; '.join(prev['regions'][k])+'\nСтало: '+'; '.join(cfg['regions'][k]))
+                  st['cfg']=cfg
+              except Exception:
+                  if not st.get('bad') or manual: events.append('🔴 Перевірте доступність, підпис і редакцію sources.json\n'+CONFIG)
+                  st['bad']=True
+                  if not prev: return events
+                  cfg=prev
+              jobs=[(k,i,u) for k,urls in cfg['regions'].items() for i,u in enumerate(urls)]
+              with ThreadPoolExecutor(5) as pool:
+                  results=list(pool.map(lambda j:check(j[0],j[2],now),jobs))
+              old=st.get('errors',{})
+              new={}
+              for (k,i,u),err in zip(jobs,results):
+                  title=REG[k][1]+(' • резерв' if i else ' • основне')
+                  last=old.get(u,{})
+                  if not err:
+                      if last.get('sent'): events.append('✅ Відновлено: '+title+'\n'+u)
+                      continue
+                  count=last.get('count',0)+1
+                  alert=manual or count>=2 or ' → ' in err
+                  rec=new[u]=dict(count=count,sent=alert or last.get('sent',False),error=err)
+                  if alert and (manual or not last.get('sent') or last.get('error')!=err or now-last.get('at',0)>=86400):
+                      rec['at']=now
+                      backup=any(a==k and not r for (a,b,c),r in zip(jobs,results))
+                      events.append(('🟠 ' if backup else '🔴 ')+title+' — '+err+'\n'+u+'\n'+('Є інше справне джерело.' if backup else 'Справного джерела для регіону не знайдено.'))
+                      if err.startswith('HTTP 3') or err in ('HTTP 404','HTTP 410'):
+                          candidate=find_new(k,u,err,now)
+                          events.append('Кандидат для ручної перевірки: '+candidate if candidate else 'Перевірте репозиторій. Нову адресу не підтверджено.')
+                  else: rec['at']=last.get('at',0)
+              st['errors']=new
+              if manual or events or not prev:
+                  return ['⚡ ЧасСвітла • '+datetime.fromtimestamp(now,TZ).strftime('%d.%m %H:%M')+' Київ',
+                      ('Резервна копія' if st.get('bad') else 'Перелік')+' №'+str(cfg['revision'])+' • справних адрес '+str(len(jobs)-len(new))+'/'+str(len(jobs))]+events
+              return []
+          
+          if __name__=='__main__':
+              CHAT=os.getenv('TG_CHANNEL','').strip()
+              if not re.fullmatch('-10[0-9]{11}',CHAT) or not os.getenv('TG_TOKEN'): raise SystemExit('Потрібні Actions secrets TG_TOKEN та TG_CHANNEL (-100...)')
+              st=json.loads(STATE.read_text()) if STATE.exists() else {}
+              manual=os.getenv('GITHUB_EVENT_NAME')=='workflow_dispatch'
+              updates=telegram('getUpdates',offset=st.get('offset',0),allowed_updates=['channel_post'],timeout=0)
+              for entry in updates:
+                  st['offset']=entry['update_id']+1
+                  m=entry.get('channel_post',{})
+                  if str(m.get('chat',{}).get('id'))==CHAT and m.get('text','').strip()=='/status': manual=True
+              lines=scan(st,time.time(),manual)
+              if lines: send(lines)
+              STATE.write_text(json.dumps(st))
+              print('Перевірка завершена. Збоїв адрес:',len(st.get('errors',{})))

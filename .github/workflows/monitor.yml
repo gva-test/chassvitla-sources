@@ -2,8 +2,7 @@ name: ChasSvitla Monitor
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 8 * * *'
-      timezone: 'Europe/Kyiv'
+    - cron: '2-57/5 * * * *'
 permissions:
   contents: read
 concurrency:
@@ -15,12 +14,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/cache@v5
+      - uses: actions/cache/restore@v5
         with:
           path: watch-state.json
           key: watch-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: watch-v1-
-      - name: Check sources
+      - name: Check Telegram and sources
+        id: monitor
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHANNEL: ${{ secrets.TG_CHANNEL }}
@@ -220,11 +220,52 @@ jobs:
               st['errors']=new
               return overview(cfg,jobs,results,now,st.get('bad'),events)
 
+          def check_request(st,now):
+              local=datetime.fromtimestamp(now,TZ)
+              day=local.date().isoformat()
+              due=(local.hour,local.minute)>=(8,17) and st.get('sent_day')!=day
+              manual=os.getenv('GITHUB_EVENT_NAME')=='workflow_dispatch'
+              updates=[]
+              try:
+                  updates=telegram('getUpdates',allowed_updates=['channel_post'],timeout=0,limit=100)
+              except SystemExit as exc:
+                  if not (manual or due): raise
+                  print('Не вдалося прочитати команди. Виконую запланований або ручний запуск.',exc)
+              requested=False
+              for update in updates:
+                  post=update.get('channel_post',{})
+                  if (str(post.get('chat',{}).get('id'))==CHAT and
+                      post.get('text','').strip().lower()=='/update' and
+                      post.get('message_id',0)>st.get('last_request',0)):
+                      requested=True
+                      st['last_request']=post['message_id']
+              if manual or due or requested:
+                  lines=scan(st,now)
+                  if not lines: raise SystemExit('Звіт не сформовано')
+                  if requested: lines[0]='🔄 За запитом • '+local.strftime('%d.%m %H:%M')+' Київ'
+                  send(lines)
+                  if due: st['sent_day']=day
+                  STATE.write_text(json.dumps(st))
+                  if os.getenv('GITHUB_OUTPUT'):
+                      with open(os.environ['GITHUB_OUTPUT'],'a') as output:
+                          print('save=true',file=output)
+                  print('Telegram прийняв звіт.', 'Проблем доступу або даних:',len(st.get('errors',{})))
+              else:
+                  print('Немає нового запиту. Графіки не завантажувалися.')
+              if updates:
+                  try:
+                      telegram('getUpdates',offset=updates[-1]['update_id']+1,allowed_updates=['channel_post'],timeout=0,limit=1)
+                  except SystemExit as exc:
+                      print('Не вдалося підтвердити прочитання команди.',exc)
+
           if __name__=='__main__':
               CHAT=os.getenv('TG_CHANNEL','').strip()
               if not re.fullmatch('-10[0-9]{11}',CHAT) or not os.getenv('TG_TOKEN'): raise SystemExit('Потрібні Actions secrets TG_TOKEN та TG_CHANNEL (-100...)')
               st=json.loads(STATE.read_text()) if STATE.exists() else {}
-              lines=scan(st,time.time())
-              if lines: send(lines)
-              STATE.write_text(json.dumps(st))
-              print('Перевірка завершена. Проблем доступу або даних:',len(st.get('errors',{})))
+              check_request(st,time.time())
+      - name: Save delivery state
+        if: steps.monitor.outputs.save == 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: watch-state.json
+          key: watch-v1-${{ github.run_id }}-${{ github.run_attempt }}

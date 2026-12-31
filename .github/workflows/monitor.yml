@@ -1,271 +1,32 @@
-name: ChasSvitla Monitor
-on:
-  workflow_dispatch:
-  schedule:
-    - cron: '2-57/5 * * * *'
-permissions:
-  contents: read
-concurrency:
-  group: chassvitla-monitor
-  cancel-in-progress: false
-jobs:
-  watch:
-    if: github.repository == 'gva-test/chassvitla-sources' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/cache/restore@v5
-        with:
-          path: watch-state.json
-          key: watch-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: watch-v1-
-      - name: Check Telegram and sources
-        id: monitor
-        env:
-          TG_TOKEN: ${{ secrets.TG_TOKEN }}
-          TG_CHANNEL: ${{ secrets.TG_CHANNEL }}
-        shell: python
-        run: |
-          import json, os, re, base64, subprocess, tempfile, time
-          import urllib.request as web
-          from urllib.error import HTTPError
-          from urllib.parse import urljoin
-          from datetime import datetime
-          from zoneinfo import ZoneInfo
-          from pathlib import Path
-          from concurrent.futures import ThreadPoolExecutor
-          from functools import lru_cache
-          REG = {'vinnytsia': ['vinnytsia', 'Вінницька область'], 'dnipro': ['dnipro', 'Дніпропетровська область · ДТЕК'], 'zhytomyr': ['Zhytomyr', 'Житомирська область'], 'zakarpattia': ['Uzhhorod', 'Закарпатська область'], 'zaporizhzhia': ['Zaporizhzhia', 'Запорізька область'], 'ivano-frankivsk': ['Ivano-Frankivsk', 'Івано-Франківська область'], 'kyiv': ['kyiv', 'Київ · місто'], 'kyiv-region': ['kyiv-region', 'Київська область'], 'lviv': ['Lviv', 'Львівська область'], 'odesa': ['odesa', 'Одеська область · ДТЕК'], 'poltava': ['poltava', 'Полтавська область'], 'rivne': ['Rivne', 'Рівненська область'], 'ternopil': ['Ternopil', 'Тернопільська область'], 'kharkiv': ['Kharkiv', 'Харківська область'], 'khmelnytskyi': ['Khmelnytskoblenerho', 'Хмельницька область'], 'cherkasy': ['Cherkasy', 'Черкаська область'], 'chernihiv': ['Chernihivoblenergo', 'Чернігівська область']}
-          PUB = 'MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAuv9j5C9q9OobFvpmOW5qhb9JYMgJGBrq9zBx8e9JDSHaVPsN5EtoOLhbLlio9kXSUPPKbihdgAP5+Y8lSjAGI4/vv0c8xUYwLDyhQFIQ9dMKVDH/8ZAE1q+OyHyQ71xmnUtkflUkQsmQQzhIJULVNn/U2vkp1Sdv4vfJoTcBNoeusQv5m9BldoVlssRLXQOJzTpjI1sVwEgyF0y1zVXNclYAO13EREs/cXH/XG2zL7SjhC4/qFquZEW3B1eYrsZBF1VSNZcL25AXQB0WVYaPEedX82sDdEHvbCpRQW/XeUV3Fz1CMKrfbN4MBvALuVK6/ygN2JFUYcMQxIUt2ml4VcA5kSumb4vJsFxuX5quXdw3fKY35x4R29gGWHn+d36X3kZ6LgysOKrn0Q5zLMrlVN2DAosP4ZJKjYAbx1STWkV5/kfCGDXBXmGPw0eVsFa//tTJ8nwygl0w9cK8lIUc1pUuXZe/re2aTovRJeQ7zAkqB5VDuTpastG08Kwma/anAgMBAAE='
-          RAW='https://raw.githubusercontent.com/'
-          CONFIG=RAW+'gva-test/chassvitla-sources/main/sources.json'
-          TZ=ZoneInfo('Europe/Kyiv')
-          STATE=Path('watch-state.json')
-          class Direct(web.HTTPRedirectHandler):
-              def redirect_request(self,*args): return None
-
-          def read(url,limit=2097152,body=None):
-              req=web.Request(url,body,{'User-Agent':'ChasSvitla Android'})
-              if body: req.add_header('Content-Type','application/json')
-              with web.build_opener(Direct).open(req,timeout=10) as r:
-                  b=r.read(limit+1)
-                  if len(b)>limit: raise ValueError('завеликий файл')
-                  return json.loads(b)
-
-          def valid(u):
-              return isinstance(u,str) and len(u)<=500 and '..' not in u and re.fullmatch(r'https://raw\.githubusercontent\.com/[\w-]+/[\w.-]+/[\w./-]+\.json',u,re.ASCII)
-
-          def config(doc):
-              with tempfile.TemporaryDirectory() as d:
-                  k=Path(d)/'pub'
-                  s=Path(d)/'sig'
-                  k.write_bytes(base64.b64decode(PUB))
-                  s.write_bytes(base64.b64decode(doc['signature'],validate=True))
-                  subprocess.run(['openssl','dgst','-sha256','-verify',str(k),'-keyform','DER','-signature',str(s)],input=doc['payload'].encode(),capture_output=True,check=True)
-              c=json.loads(doc['payload'])
-              if type(c['revision'])!=int or not 1<=c['revision']<=2147483647 or set(c['regions'])!=set(REG): raise ValueError()
-              for urls in c['regions'].values():
-                  if type(urls)!=list or not 1<=len(urls)<=2 or not all(map(valid,urls)): raise ValueError()
-              return c
-
-          def check(k,u,now):
-              try:
-                  j=read(u)
-                  if j['regionId'].lower() not in (k,REG[k][0].lower()): return 'інший регіон'
-                  if (j.get('lastUpdateStatus') or {}).get('ok') is False: return 'помилка оновлення'
-                  stamp=datetime.fromisoformat(j['lastUpdated'].replace('Z','+00:00'))
-                  if not stamp.tzinfo: return 'час без часового поясу'
-                  age=now-stamp.timestamp()
-                  if age< -600: return 'час у майбутньому'
-                  today=datetime.fromtimestamp(now,TZ).date()
-                  day=next((v for t,v in j['fact']['data'].items() if datetime.fromtimestamp(int(t),TZ).date()==today),{})
-                  qs=[v for name,v in day.items() if re.fullmatch(r'GPV[1-9]\d{0,2}\.[1-9]\d?',name) and isinstance(v,dict)]
-                  if not qs: return 'немає черг на сьогодні'
-                  if not any(str(h) in q and q[str(h)] in ('yes','no','maybe','first','second','mfirst','msecond') for q in qs for h in range(1,25)): return 'невідомий формат годин'
-                  return 'старіше 2 год' if age>7200 else ''
-              except HTTPError as e:
-                  target=urljoin(u,e.headers.get('Location',''))
-                  if 300<=e.code<400 and valid(target) and target!=u: return 'HTTP '+str(e.code)+' → '+target
-                  return 'HTTP '+str(e.code)
-              except (OSError,TimeoutError): return 'мережа або тайм-аут'
-              except Exception: return 'пошкоджений JSON або новий формат'
-
-          @lru_cache(None)
-          def tree(repo):
-              try:
-                  api='https://api.github.com/repos/'+repo
-                  branch=read(api)['default_branch']
-                  return [RAW+repo+'/'+branch+'/'+i['path'] for i in read(api+'/git/trees/'+branch+'?recursive=1',5000000)['tree'] if i['type']=='blob' and i['path'].endswith('.json')]
-              except Exception: return []
-
-          def find_new(k,u,err,now):
-              repo='/'.join(u[len(RAW):].split('/')[:2])
-              names={u.split('/')[-1].lower(),k+'.json',REG[k][0].lower()+'.json'}
-              paths=[a for a in tree(repo) if a.split('/')[-1].lower() in names]
-              if ' → ' in err: paths.insert(0,err.split(' → ')[1])
-              for a in paths[:4]:
-                  if a!=u and valid(a) and check(k,a,now) in ('','старіше 2 год'): return a
-
-          def telegram(method,**params):
-              try:
-                  result=read('https://api.telegram.org/bot'+os.environ['TG_TOKEN'].strip()+'/'+method,body=json.dumps(params).encode())
-                  if result['ok']: return result['result']
-              except HTTPError as e: raise SystemExit('Telegram HTTP '+str(e.code)+' — перевірте токен, ID, право публікації та відсутність webhook.') from None
-              except Exception: pass
-              raise SystemExit('Telegram недоступний або відповідь некоректна')
-
-          def units(text):
-              return len(text.encode('utf-16-le'))//2
-
-          def send(lines):
-              if None not in lines:
-                  telegram('sendMessage',chat_id=CHAT,text='\n'.join(lines),link_preview_options={'is_disabled':True})
-                  return
-              split=lines.index(None)
-              top='\n'.join(lines[:split])+'\n'
-              body='\n'.join(lines[split+1:])
-              telegram('sendMessage',chat_id=CHAT,text=top+body,
-                       entities=[dict(type='expandable_blockquote',offset=units(top),length=units(body))],
-                       link_preview_options={'is_disabled':True})
-
-          def overview(cfg,jobs,results,now,backup,events):
-              rows={k:[] for k in cfg['regions']}
-              for (k,i,u),r in zip(jobs,results):
-                  rows[k].append(r)
-              stale='старіше 2 год'
-              missing='немає черг на сьогодні'
-              ok=('',stale)
-              down=sum(r.startswith(('HTTP ','мережа')) for r in results)
-              moved=sum(r.startswith('HTTP 3') or r in ('HTTP 404','HTTP 410') for r in results)
-              covered=sum(any(r in ok for r in rs) for rs in rows.values())
-              bad=sum(r not in ok and r!=missing for r in results)-down
-              main=sum(rs[0] in ok for rs in rows.values())
-              n=len(jobs)
-              total=sum(r in ok for r in results)
-              checked=datetime.fromtimestamp(now,TZ).strftime('%d.%m • %H:%M')
-              lines=['⚡ ЧасСвітла • '+checked+' Київ',
-                     f'📂 Завантажено файлів — {n-down}/{n}',
-                     f'📍 Графік на сьогодні — {covered}/{len(rows)} регіонів']
-              if backup: lines.append('🔴 Помилка переліку джерел. Використано копію.')
-              if down or bad: lines.append(f'🔴 Помилки доступу — {down} • даних — {bad}')
-              if moved: lines.append(f'🔎 Перевірити адреси — {moved}')
-              if any(e.startswith('🔄') for e in events): lines.append('🔄 Оновлено перелік джерел')
-              if any(e.startswith('✅') for e in events): lines.append('✅ Є відновлення')
-              if covered<len(rows): lines.append(f'🟡 Без підтвердженого графіка — {len(rows)-covered}')
-              lines.extend([None,'Деталі за регіонами', 'Основне / резервне джерело',
-                            '🟢 до 2 год • 🕓 понад 2 год','⚪ без черг • 🔴 помилка'])
-              def rank(rs):
-                  if not any(r in ok for r in rs): return 0
-                  if any(r not in ok for r in rs): return 1
-                  return 2
-              for k,rs in sorted(rows.items(),key=lambda item:rank(item[1])):
-                  marks=' / '.join('🟢' if not r else '🕓' if r==stale else '⚪' if r==missing else '🔴' for r in rs)
-                  errors=[r.split(' → ')[0] for r in rs if r not in ok and r!=missing]
-                  lines.append(marks+'  '+REG[k][1]+(' — '+', '.join(errors) if errors else ''))
-              lines+=['',f'Основні з графіком — {main}/{len(rows)}',
-                      f'Резервні з графіком — {total-main}/{n-len(rows)}' if n>len(rows) else 'Без резервних адрес',
-                      f'Файлів без черг — {results.count(missing)}',
-                      f'Графіків старших за 2 год — {results.count(stale)}',
-                      ('Копія переліку №' if backup else 'Підпис перевірено • перелік №')+str(cfg['revision'])]
-              for event in sorted(events,key=lambda e:0 if e.startswith('Кандидат') else 1):
-                  if event.startswith(('🟡 Без черг','Перевірте репозиторій')): continue
-                  if units('\n'.join(x for x in lines if x is not None))+units(event)>3800:
-                      lines.append('Частину посилань пропущено. Перелік джерел — '+CONFIG)
-                      break
-                  lines.append(event)
-              return lines
-
-          def scan(st,now):
-              prev=st.get('cfg')
-              events=[]
-              try:
-                  cfg=config(read(CONFIG,65536))
-                  if prev and (cfg['revision']<prev['revision'] or (cfg['revision']==prev['revision'] and cfg!=prev)): raise ValueError()
-                  if st.pop('bad',False): events.append('✅ Перелік джерел відновлено')
-                  if prev and prev!=cfg:
-                      events.append('🔄 Нова підписана редакція №'+str(cfg['revision']))
-                      for k in REG:
-                          if prev['regions'][k]!=cfg['regions'][k]:
-                              events.append(REG[k][1]+'\nБуло: '+'; '.join(prev['regions'][k])+'\nСтало: '+'; '.join(cfg['regions'][k]))
-                  st['cfg']=cfg
-              except Exception:
-                  events.append('🔴 Перевірте доступність, підпис і редакцію sources.json\n'+CONFIG)
-                  st['bad']=True
-                  if not prev: return events
-                  cfg=prev
-              jobs=[(k,i,u) for k,urls in cfg['regions'].items() for i,u in enumerate(urls)]
-              with ThreadPoolExecutor(5) as pool:
-                  results=list(pool.map(lambda j:check(j[0],j[2],now),jobs))
-              stale='старіше 2 год'
-              missing='немає черг на сьогодні'
-              down=sum(r.startswith(('HTTP ','мережа')) for r in results)
-              today=sum(r in ('',stale) for r in results)
-              old={u:e for u,e in st.get('errors',{}).items() if e.get('error')!=stale}
-              restored=[]
-              new={}
-              for (k,i,u),err in zip(jobs,results):
-                  title=REG[k][1]+(' • резерв' if i else ' • основне')
-                  last=old.get(u,{})
-                  if err in ('',stale):
-                      if last.get('sent'): restored.append(title)
-                      continue
-                  new[u]=dict(sent=True,error=err)
-                  backup=any(a==k and r in ('',stale) for (a,b,c),r in zip(jobs,results))
-                  if err==missing: continue
-                  events.append(('🟠 ' if backup else '🔴 ')+title+' — '+err+'\n'+u+'\n'+('Інше джерело містить черги на сьогодні.' if backup else 'Дані на сьогодні не підтверджені.'))
-                  if err.startswith('HTTP 3') or err in ('HTTP 404','HTTP 410'):
-                      candidate=find_new(k,u,err,now)
-                      events.append('Кандидат • '+title+' — '+candidate if candidate else 'Перевірте репозиторій. Нову адресу не підтверджено.')
-              if restored: events.append('✅ Дані відновлено — '+', '.join(restored))
-              st['errors']=new
-              return overview(cfg,jobs,results,now,st.get('bad'),events)
-
-          def check_request(st,now):
-              local=datetime.fromtimestamp(now,TZ)
-              day=local.date().isoformat()
-              due=(local.hour,local.minute)>=(8,17) and st.get('sent_day')!=day
-              manual=os.getenv('GITHUB_EVENT_NAME')=='workflow_dispatch'
-              updates=[]
-              try:
-                  updates=telegram('getUpdates',allowed_updates=['channel_post'],timeout=0,limit=100)
-              except SystemExit as exc:
-                  if not (manual or due): raise
-                  print('Не вдалося прочитати команди. Виконую запланований або ручний запуск.',exc)
-              requested=False
-              for update in updates:
-                  post=update.get('channel_post',{})
-                  if (str(post.get('chat',{}).get('id'))==CHAT and
-                      post.get('text','').strip().lower()=='/update' and
-                      post.get('message_id',0)>st.get('last_request',0)):
-                      requested=True
-                      st['last_request']=post['message_id']
-              if manual or due or requested:
-                  lines=scan(st,now)
-                  if not lines: raise SystemExit('Звіт не сформовано')
-                  if requested: lines[0]='🔄 За запитом • '+local.strftime('%d.%m %H:%M')+' Київ'
-                  send(lines)
-                  if due: st['sent_day']=day
-                  STATE.write_text(json.dumps(st))
-                  if os.getenv('GITHUB_OUTPUT'):
-                      with open(os.environ['GITHUB_OUTPUT'],'a') as output:
-                          print('save=true',file=output)
-                  print('Telegram прийняв звіт.', 'Проблем доступу або даних:',len(st.get('errors',{})))
-              else:
-                  print('Немає нового запиту. Графіки не завантажувалися.')
-              if updates:
-                  try:
-                      telegram('getUpdates',offset=updates[-1]['update_id']+1,allowed_updates=['channel_post'],timeout=0,limit=1)
-                  except SystemExit as exc:
-                      print('Не вдалося підтвердити прочитання команди.',exc)
-
-          if __name__=='__main__':
-              CHAT=os.getenv('TG_CHANNEL','').strip()
-              if not re.fullmatch('-10[0-9]{11}',CHAT) or not os.getenv('TG_TOKEN'): raise SystemExit('Потрібні Actions secrets TG_TOKEN та TG_CHANNEL (-100...)')
-              st=json.loads(STATE.read_text()) if STATE.exists() else {}
-              check_request(st,time.time())
-      - name: Save delivery state
-        if: steps.monitor.outputs.save == 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: watch-state.json
-          key: watch-v1-${{ github.run_id }}-${{ github.run_attempt }}
+async function dispatch(env, mode, requestId = "") {
+  const res = await fetch("https://api.github.com/repos/gva-test/chassvitla-sources/actions/workflows/monitor.yml/dispatches", {
+    method:"POST", redirect:"error",
+    headers:{"User-Agent":"ChasSvitla-Monitor","Content-Type":"application/json",
+      "Accept":"application/vnd.github+json","Authorization":"Bearer "+env.GH_TOKEN},
+    body:JSON.stringify({ref:"main",inputs:{mode,request_id:requestId}})
+  });
+  if (!res.ok) throw new Error("GitHub HTTP "+res.status);
+}
+export default {
+  async fetch(req,env) {
+    if (req.method!=="POST" || new URL(req.url).pathname!=="/telegram") return new Response(null,{status:404});
+    if (!env.HOOK_SECRET || env.HOOK_SECRET.length<32 ||
+        req.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.HOOK_SECRET)
+      return new Response(null,{status:403});
+    const msg=(await req.json()).channel_post;
+    if (!msg || !env.TG_CHANNEL || String(msg.chat?.id)!==env.TG_CHANNEL ||
+        msg.chat.type!=="channel" || msg.text?.trim().toLowerCase()!=="/update" ||
+        !Number.isSafeInteger(msg.message_id)) return new Response(null,{status:204});
+    try {
+      await dispatch(env,"telegram",String(msg.message_id));
+      return new Response(null,{status:204});
+    } catch(e) {
+      console.error(e.message);
+      return new Response(null,{status:503});
+    }
+  },
+  async scheduled(event,env) {
+    const hour=new Intl.DateTimeFormat("en-GB",{timeZone:"Europe/Kyiv",hour:"2-digit",hourCycle:"h23"}).format(new Date(event.scheduledTime));
+    if (hour==="08" || hour==="09") await dispatch(env,"daily");
+  }
+};
